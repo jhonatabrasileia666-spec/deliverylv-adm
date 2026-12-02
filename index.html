@@ -561,8 +561,10 @@ window.LVAlerts=(()=>{
   // Carregamento serializado: o Realtime sinaliza mudanças sem multiplicar leituras simultâneas.
   let ordersFetching=null,ordersRefreshQueued=false,ordersRefreshQueuedNotify=false,ordersRealtimeTimer=null;
   let ordersProductsCache=null,ordersProductsCacheAt=0,ordersLastSnapshot='',ordersLastErrorAt=0;
+  let ordersLastFullRefreshAt=0,ordersProbeClient=null;
   function loadRealOrders({notify=true}={}){
     if(ordersFetching){ordersRefreshQueued=true;ordersRefreshQueuedNotify=ordersRefreshQueuedNotify||notify;return ordersFetching}
+    ordersLastFullRefreshAt=Date.now();
     ordersFetching=(async()=>{
       const useCachedProducts=ordersProductsCache&&Date.now()-ordersProductsCacheAt<600000;
       const [orderResult,itemResult,productResult]=await Promise.all([
@@ -616,19 +618,41 @@ window.LVAlerts=(()=>{
     if(ordersRealtimeTimer)clearTimeout(ordersRealtimeTimer);
     ordersRealtimeTimer=window.setTimeout(()=>{ordersRealtimeTimer=null;loadRealOrders()},650);
   }
+  // A sessão do painel é enviada no cabeçalho REST. Não depender do
+  // Realtime para descobrir pedidos novos: verificar IDs com a mesma sessão.
+  async function checkForNewOrders(){
+    if(document.hidden||!panelProfile||ordersFetching||ordersProbeClient===db)return;
+    if(Date.now()-ordersLastFullRefreshAt>=30000){
+      await loadRealOrders();return;
+    }
+    const client=db;
+    ordersProbeClient=client;
+    try{
+      const {data,error}=await client.from('orders').select('id').order('id',{ascending:false}).limit(20);
+      if(client!==db||!panelProfile||document.hidden)return;
+      if(error){console.warn('Falha na verificação de novos pedidos:',error);return}
+      if((data||[]).some(row=>!knownOrderIds.has(String(row.id))))await loadRealOrders();
+    }catch(error){console.warn('Falha na verificação de novos pedidos:',error)}
+    finally{if(ordersProbeClient===client)ordersProbeClient=null}
+  }
   function subscribeToOrders(){
     if(ordersChannel)return;
     ordersChannel=db.channel('orders-realtime').on('postgres_changes',{event:'*',schema:'public',table:'orders'},scheduleRealtimeOrdersReload).subscribe(status=>{
-      if(status==='CHANNEL_ERROR')console.error('Erro no Realtime de pedidos');
+      if(status==='SUBSCRIBED')void checkForNewOrders();
+      if(status==='CHANNEL_ERROR'||status==='TIMED_OUT'||status==='CLOSED')console.warn('Realtime de pedidos:',status);
     });
   }
   function startOrdersRefresh(){
     if(ordersRefreshTimer)return;
-    // Realtime entrega novas alterações rapidamente; polling é apenas contingência.
-    ordersRefreshTimer=window.setInterval(()=>{if(!document.hidden&&panelProfile)loadRealOrders()},30000);
+    ordersRefreshTimer=window.setInterval(()=>{void checkForNewOrders()},5000);
+    void checkForNewOrders();
   }
   document.addEventListener('visibilitychange',()=>{
-    if(!document.hidden&&panelProfile)loadRealOrders();
+    if(!document.hidden&&panelProfile)void loadRealOrders();
+  });
+  window.addEventListener('focus',()=>{void checkForNewOrders()});
+  window.addEventListener('online',()=>{
+    if(!document.hidden&&panelProfile)void loadRealOrders();
   });
   let menuProducts=[],menuCategories=[],menuProductSizes=[],menuPizzaSizes=[],menuPizzaEdges=[],menuEsfihaCategory=null;
   const escapeMenuText=value=>String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
@@ -1518,7 +1542,7 @@ window.LVAlerts=(()=>{
     if(ordersChannel){try{await db.removeChannel(ordersChannel)}catch(error){} ordersChannel=null}
     if(ordersRefreshTimer){clearInterval(ordersRefreshTimer);ordersRefreshTimer=null}
     if(ordersRealtimeTimer){clearTimeout(ordersRealtimeTimer);ordersRealtimeTimer=null}
-    ordersLastSnapshot='';ordersProductsCache=null;ordersProductsCacheAt=0;ordersRefreshQueued=false;ordersRefreshQueuedNotify=false;knownOrderIds.clear();orders=[];
+    ordersLastSnapshot='';ordersLastFullRefreshAt=0;ordersProductsCache=null;ordersProductsCacheAt=0;ordersRefreshQueued=false;ordersRefreshQueuedNotify=false;knownOrderIds.clear();orders=[];
     panelToken='';
     panelProfile=null;
     document.querySelector('#remote-update-section').style.display='none';
